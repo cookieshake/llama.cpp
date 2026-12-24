@@ -60,6 +60,10 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         "[TOOL_CALLS]",
         "[ARGS]",
     };
+    // shortcut: only user turns are marked (assistant/tool boundaries are not), so a checkpoint lands before each [INST]; upgrade if tool-result turns need a checkpoint too
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_USER, "[INST]" },
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
