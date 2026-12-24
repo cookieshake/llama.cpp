@@ -1760,6 +1760,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 8192, 1280, nb, n_slices, GGML_TYPE_Q8_0));
         }
     }
+    // one K/V head and one list per token: the heads are the query batch, the tokens are processed in chunks
+    for (int64_t n_slices : {15, 16, 32, 33, 70}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 16, 4096, 2048, 1, n_slices));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 16, 4096, 2048, 1, n_slices, GGML_TYPE_F16, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 16, 4096, 2048, 1, 40, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 1, 12, 3000,  512, 1, 40, GGML_TYPE_F16, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 1, 12, 3000,  500, 1, 40));
+
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));

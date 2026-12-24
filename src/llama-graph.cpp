@@ -3735,9 +3735,25 @@ ggml_tensor * llm_graph_context::build_attn(
                 k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) && llama_kv_cache::tensor_in_file(v) &&
                 mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
 
-            if (gather_host_kv) {
-                kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
-                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
+            // one K/V head on Metal: attending to the selected cells only costs the same for any n_kv, the masked window grows with it
+            // shortcut: the n_kv limits are measured on M1 Max with 16 heads and n_top = 2048, measure again for other devices
+            const ggml_tensor * k_base = k->view_src ? k->view_src : k;
+            const bool select_rows = !gather_host_kv &&
+                cparams.flash_attn && k->ne[1] == 1 && v->ne[1] == 1 && k->ne[3] == 1 && v->nb[1] <= v->nb[2] && k_base->buffer &&
+                strncmp(ggml_backend_buffer_name(k_base->buffer), "MTL", 3) == 0 &&
+                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                top_k->op == GGML_OP_TOP_K && top_k->src[0]->op == GGML_OP_LIGHTNING_INDEXER && hparams.f_max_alibi_bias == 0.0f &&
+                mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && k->ne[2] > (n_tokens < 20 ? 3328 : 6400);
+
+            if (gather_host_kv || select_rows) {
+                kv_rows = gather_host_kv ? build_rows_in_cell_order(ctx0, top_k, n_tokens) : ggml_reshape_2d(ctx0, top_k, n_top, n_tokens);
+                // the scores are -INF for masked cells: scaled to 0 or -INF they are the mask values of the selected cells
+                // a view of the mask itself would be copied to the device for each layer
+                ggml_tensor * cells = select_rows ? top_k->src[0] : mask;
+                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cells, 1, cells->ne[0], n_tokens), kv_rows);
+                if (select_rows) {
+                    sel_mask = ggml_scale(ctx0, sel_mask, 1e-30f);
+                }
                 mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
 
                 // finish selection before cpy_k so store + gather stay in one CPU split
