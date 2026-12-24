@@ -120,6 +120,11 @@ kernel void kernel_unary_impl(
             dst_ptr[i0] = ggml_metal_unary_cast<T>(x * x);
         }
 
+        if (FC_OP == OP_UNARY_NUM_TANH_RELU_SQR) {
+            const TC y = fmax(0, args.val * precise::tanh(args.scale * x));
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(y * y);
+        }
+
         if (FC_OP == OP_UNARY_NUM_SQRT) {
             dst_ptr[i0] = ggml_metal_unary_cast<T>(sqrt(x));
         }

@@ -3277,6 +3277,64 @@ void kernel_mul_mv_mxfp4_f32_impl(
     }
 }
 
+// short rows of 8*n blocks: 4 threads share a block to keep all threads busy, more rows per simdgroup amortize the src1 loads
+// the number of rows must be a multiple of NR0*NSG
+template<int NR0, typename args_t>
+void kernel_mul_mv_mxfp4_f32_short_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const int first_row = (tgpig.x*FC_mul_mv_nsg + sgitg)*NR0;
+
+    device const char  * x = src0 + first_row*args.nb01;
+    device const float * y = (device const float *) src1;
+
+    const int nb = args.ne00/QK_MXFP4;
+
+    const short ix = tiisg/4; // block
+    const short iq = tiisg%4; // quarter of the block
+
+    float sumf[NR0] = { 0.f };
+
+    for (int ib = ix; ib < nb; ib += 8) {
+        device const float4 * y4 = (device const float4 *) (y + ib*QK_MXFP4);
+
+        const float4 yl = y4[iq];
+        const float4 yh = y4[iq + 4];
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const block_mxfp4 & xb = *((device const block_mxfp4 *) (x + row*args.nb01) + ib);
+            device const uint8_t     * q  = (device const uint8_t *) xb.qs + 4*iq;
+
+            // the quants are only byte aligned: funnel-shift the aligned words that cover them
+            device const uint32_t * pw = (device const uint32_t *) ((ulong) q & ~3ul);
+            const uint sh = ((uint) (ulong) q & 3u)*8;
+            const uint32_t a = pw[0];
+            const uint32_t b = pw[sh ? 1 : 0];
+            const uint32_t w = (a >> sh) | ((b << 1) << (31 - sh));
+
+            const float4 acc = yl*e2m1_lo4(w) + yh*e2m1_hi4(w);
+
+            // 16384 undoes the 2^-14 of the decode
+            sumf[row] += (e8m0_to_fp32(xb.e)*16384.0f) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst;
+
+    for (short row = 0; row < NR0; ++row) {
+        const float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = sum_all;
+        }
+    }
+}
+
 [[host_name("kernel_mul_mv_mxfp4_f32")]]
 kernel void kernel_mul_mv_mxfp4_f32(
         constant ggml_metal_kargs_mul_mv & args,
@@ -3779,6 +3837,8 @@ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_1, N_R0_Q5_1>>>;
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<4>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_short")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_short_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
@@ -3800,3 +3860,47 @@ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_ID_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
 template [[host_name("kernel_mul_mv_id_tq1_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq1_0_f32_impl  <N_R0_TQ1_0>>>;
+
+constant bool FC_mul_mm_tiny_add [[function_constant(FC_MUL_MM_TINY + 0)]];
+
+// src0 [K, M] with K, M <= 4 times many short src1 columns, one thread per column
+// FC_mul_mm_tiny_add: also add the outer product of w [1, M] and u [1, N] (hyper-connection stream update)
+template<typename T0>
+kernel void kernel_mul_mm_tiny(
+        constant ggml_metal_kargs_mul_mm_tiny & args,
+        device const char  * src0,
+        device const float * src1,
+        device const float * w,
+        device const float * u,
+        device       float * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    if (tpig >= (uint) args.ne11) {
+        return;
+    }
+
+    float y[4];
+    for (short k = 0; k < args.ne00; ++k) {
+        y[k] = src1[(uint64_t) tpig*args.ne00 + k];
+    }
+
+    const float uv = FC_mul_mm_tiny_add ? u[tpig] : 0.0f;
+
+    for (short m = 0; m < args.ne01; ++m) {
+        device const T0 * x = (device const T0 *) (src0 + m*args.nb01);
+
+        float res = 0.0f;
+        for (short k = 0; k < args.ne00; ++k) {
+            res += (float) x[k] * y[k];
+        }
+
+        dst[(uint64_t) tpig*args.ne01 + m] = FC_mul_mm_tiny_add ? res + w[m]*uv : res;
+    }
+}
+
+typedef decltype(kernel_mul_mm_tiny<float>) kernel_mul_mm_tiny_t;
+
+template [[host_name("kernel_mul_mm_tiny_f32")]]  kernel kernel_mul_mm_tiny_t kernel_mul_mm_tiny<float>;
+template [[host_name("kernel_mul_mm_tiny_f16")]]  kernel kernel_mul_mm_tiny_t kernel_mul_mm_tiny<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_tiny_bf16")]] kernel kernel_mul_mm_tiny_t kernel_mul_mm_tiny<bfloat>;
+#endif

@@ -465,6 +465,74 @@ struct test_norm_scale : public test_case {
     }
 };
 
+// GGML_OP_SCALE + TANH + GGML_OP_SCALE + RELU + GGML_OP_SQR (soft-clamped squared ReLU)
+struct test_tanh_relu_sqr : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool reuse; // use an intermediate result twice, must not fuse
+
+    std::string vars() override { return VARS_TO_STR2(ne, reuse); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TANH_RELU_SQR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_tanh_relu_sqr(std::array<int64_t, 4> ne, bool reuse = false) : ne(ne), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * t   = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f/16.0f)), 16.0f);
+        ggml_tensor * out = ggml_sqr(ctx, ggml_relu(ctx, t));
+        if (reuse) {
+            out = ggml_add(ctx, out, t);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), -40.0f, 40.0f);
+    }
+};
+
+// GGML_OP_MUL_MAT + GGML_OP_MUL_MAT + GGML_OP_ADD (hyper-connection update: mix*streams + w*update)
+struct test_hc_update : public test_case {
+    const ggml_type type; // type of the mixing matrix
+    const int64_t n_embd;
+    const int64_t n_stream;
+    const int64_t n_tokens;
+    const bool swap; // add the products in the reverse order
+
+    std::string vars() override { return VARS_TO_STR5(type, n_embd, n_stream, n_tokens, swap); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_UPDATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_hc_update(ggml_type type, int64_t n_embd, int64_t n_stream, int64_t n_tokens, bool swap = false)
+        : type(type), n_embd(n_embd), n_stream(n_stream), n_tokens(n_tokens), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mix = ggml_new_tensor_2d(ctx, type,          n_stream, n_stream);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_stream, n_embd*n_tokens);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_stream);
+        ggml_tensor * u   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_embd*n_tokens);
+
+        ggml_tensor * a = ggml_mul_mat(ctx, mix, x);
+        ggml_tensor * b = ggml_mul_mat(ctx, w, u);
+        ggml_tensor * out = swap ? ggml_add(ctx, b, a) : ggml_add(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4893,9 +4961,28 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
 
+    test_cases.emplace_back(new test_tanh_relu_sqr({4096, 10, 1, 1}));
+    test_cases.emplace_back(new test_tanh_relu_sqr({4096, 10, 7, 1}));
+    test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}));
+    test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}, true));
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int64_t n_stream : {2, 3, 4, 5}) {
+            for (int64_t n_tokens : {1, 7}) {
+                test_cases.emplace_back(new test_hc_update(type, 3072, n_stream, n_tokens));
+                test_cases.emplace_back(new test_hc_update(type, 3072, n_stream, n_tokens, true));
+            }
+        }
+    }
+
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
+    for (int n_tokens : {1, 3, 128}) {
+        test_cases.emplace_back(new test_moe_reduce(768,  9, n_tokens));
+        test_cases.emplace_back(new test_moe_reduce(768, 10, n_tokens));
+        test_cases.emplace_back(new test_moe_reduce(768, 10, n_tokens, false, true));
+    }
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));

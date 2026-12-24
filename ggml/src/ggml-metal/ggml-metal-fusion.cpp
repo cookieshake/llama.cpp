@@ -628,7 +628,7 @@ static bool ggml_metal_fusion_check_topk_moe(
     return true;
 }
 
-#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 8
+#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 10
 
 struct ggml_metal_moe_reduce_match {
     const ggml_tensor * experts;
@@ -843,6 +843,66 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// SCALE + TANH + SCALE + RELU + SQR: element-wise, so the output may alias the input
+static bool ggml_metal_fusion_check_tanh_relu_sqr(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    for (int j = 0; j < 5; ++j) {
+        if (nodes[j]->type != GGML_TYPE_F32 || nodes[j]->src[0]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+
+    return ggml_get_unary_op(nodes[1]) == GGML_UNARY_OP_TANH && ggml_get_unary_op(nodes[3]) == GGML_UNARY_OP_RELU &&
+        ggml_get_op_params_f32(nodes[0], 1) == 0.0f && ggml_get_op_params_f32(nodes[2], 1) == 0.0f &&
+        ggml_is_contiguous_rows(nodes[0]->src[0]) && ggml_is_contiguous(nodes[4]);
+}
+
+// mix*streams + w*update, with mix [K, M], streams [K, N], w [1, M], update [1, N]
+static bool ggml_metal_fusion_check_hc_update(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const ggml_tensor * mix = nodes[0];
+    const ggml_tensor * upd = nodes[1];
+    const ggml_tensor * add = nodes[2];
+
+    if (add->src[0] != mix || add->src[1] != upd || upd->src[0] == mix || upd->src[1] == mix || add->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(mix, upd) || !ggml_is_contiguous(add) ||
+        !ggml_metal_op_mul_mat_use_tiny(mix) || !ggml_metal_op_mul_mat_use_tiny(upd) ||
+        upd->src[0]->ne[0] != 1 || upd->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(upd->src[0])) {
+        return false;
+    }
+
+    const int out = node_idxs[idx + 2];
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &out, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    // each thread reads and writes one column, so only a square mix can update the streams in place
+    const ggml_tensor * streams = mix->src[1];
+    return !ggml_metal_fusion_overlap(add, mix->src[0]) && !ggml_metal_fusion_overlap(add, upd->src[0]) &&
+        !ggml_metal_fusion_overlap(add, upd->src[1]) &&
+        ((add->data == streams->data && ggml_are_same_shape(add, streams)) || !ggml_metal_fusion_overlap(add, streams));
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -892,6 +952,21 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_moe_reduce_9 = {
+    GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+};
+static const std::vector<ggml_op> ops_moe_reduce_10 = {
+    GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+};
+
+static const std::vector<ggml_op> ops_tanh_relu_sqr = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+
+static const std::vector<ggml_op> ops_hc_update = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
+
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
@@ -939,6 +1014,12 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_6, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
+    { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_9, {}, true, ggml_metal_fusion_check_moe_reduce },
+    { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_10, {}, true, ggml_metal_fusion_check_moe_reduce },
+
+    { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
+
+    { GGML_METAL_FUSION_HC_UPDATE, ops_hc_update, {}, true, ggml_metal_fusion_check_hc_update },
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
@@ -994,6 +1075,11 @@ void ggml_metal_fusion_add_alloc_deps(
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
             if ((int) fusion.ops_all.size() <= best_raw) {
+                continue;
+            }
+            // pinning the inputs would only grow the compute buffer: the first is element-wise and safe in place, the sum of the
+            // second takes the place of the first product, which is allocated while all of the inputs are alive
+            if (fusion.id == GGML_METAL_FUSION_TANH_RELU_SQR || fusion.id == GGML_METAL_FUSION_HC_UPDATE) {
                 continue;
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
