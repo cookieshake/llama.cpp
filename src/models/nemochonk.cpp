@@ -390,18 +390,22 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // here and below: expand the inputs first, so that backends see the ops that they can fuse next to each other
+    ggml_tensor * qkv_in[] = { build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), build_lora_mm(l.wv, x) };
+    for (auto * cur : qkv_in) {
+        ggml_build_forward_expand(gf, cur);
+    }
+    auto * qkv = ggml_concat(ctx0, qkv_in[0], qkv_in[1], 0);
+    qkv = ggml_concat(ctx0, qkv, qkv_in[2], 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    ggml_build_forward_expand(gf, mixed);
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
     };
-    auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
-    auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
@@ -410,22 +414,31 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
-
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+    g    = ggml_reshape_3d(ctx0, g, h, 1, n_tokens);
+    beta = ggml_reshape_4d(ctx0, beta, 1, h, t*r, s);
     auto * states = inp->mctx->get_s_l(il);
     auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
-    auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    for (auto * cur : { value, g, beta, state }) {
+        ggml_build_forward_expand(gf, cur);
+    }
+
+    auto * q = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
+    ggml_build_forward_expand(gf, q);
+    auto * k = ggml_reshape_4d(ctx0, build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f), d, h, t*r, s);
+    ggml_build_forward_expand(gf, k);
+
+    // decay on the first update, read on the last one
+    q = ggml_reshape_4d(ctx0, ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0), d, h, t*r, s);
+    // the delta-net kernel expects a square state
+    value = ggml_reshape_4d(ctx0, ggml_pad(ctx0, value, d - v, 0, 0, 0), d, h, t*r, s);
+    g = ggml_reshape_4d(ctx0, ggml_pad(ctx0, g, 0, r - 1, 0, 0), 1, h, t*r, s);
+    for (auto * cur : { q, value, g }) {
+        ggml_build_forward_expand(gf, cur);
+    }
+    auto * out = build_recurrent_attn(inp, states, q, k, value, g, beta, state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+    ggml_build_forward_expand(gf, out);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

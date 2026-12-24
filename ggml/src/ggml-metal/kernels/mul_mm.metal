@@ -478,8 +478,9 @@ kernel void kernel_mul_mm_id(
     threadgroup S1 * sb = (threadgroup S1 *)(shmem + NR0*NK*sizeof(S0));
 
 
-    const int tile = tgpig.x; // entry tile, described by the prepass
-    const int r0   = tgpig.y*NR0;
+    // the row blocks of a tile run next to each other: they read the same src1 rows, which are scattered over many pages
+    const int r0   = tgpig.x*NR0;
+    const int tile = tgpig.y; // entry tile, described by the prepass
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
