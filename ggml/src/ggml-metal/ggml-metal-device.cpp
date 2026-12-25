@@ -1160,6 +1160,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
+                // short rows leave simdgroups of the generic kernel idle
+                if ((ne00 == 256 && ne01 % 16 == 0) || (ne00 == 512 && ne01 % 8 == 0)) {
+                    suffix = ne00 == 256 ? "_sg_r4_p1" : "_sg_r4_p2";
+                    nsg    = ne00 == 256 ? 4 : 2;
+                    nr0    = 4*nsg;
+                    smem   = 0;
+                }
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1483,6 +1490,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
+                // short rows leave simdgroups of the generic kernel idle
+                if ((ne00 == 256 || ne00 == 512 || ne00 == 2048) && ne01 % 16 == 0) {
+                    suffix = ne00 == 256 ? "_sg_r4_p1" : ne00 == 512 ? "_sg_r4_p2" : "_sg_r4_p4";
+                    nsg    = ne00 == 512 ? 2 : 4;
+                    nr0    = 4*nsg;
+                    smem   = 0;
+                }
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1540,7 +1554,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
-                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                if (ne01 % 32 == 0 && (ne00 <= N_R0_ID_SHORT_MAX || op->src[2]->ne[1] > 1)) {
+                    suffix = "_r8";
+                    nr0 = 8;
+                    nsg = 4;
+                } else {
                     suffix = "_r4";
                     nr0 = N_R0_ID_Q6_K;
                 }

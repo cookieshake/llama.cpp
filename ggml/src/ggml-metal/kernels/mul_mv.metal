@@ -597,6 +597,104 @@ kernel void kernel_mul_mv_q8_0_f32(
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// every simdgroup reduces its own rows: no idle simdgroups on rows shorter than 1024 weights, no threadgroup barriers
+// the partial sums are the ones of the 4 simdgroups of kernel_mul_mv_q8_0_f32, added in the same order, so the results
+// are bit-identical to it. needs ne01 % (NR0*FC_mul_mv_nsg) == 0
+template<short NR0, short NP, typename args_t>
+void kernel_mul_mv_q8_0_f32_sg_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = (tgpig.x*FC_mul_mv_nsg + sgitg)*NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = r1*args.nb11 + (i12            )*args.nb12 + (i13            )*args.nb13;
+
+    const short ix = tiisg/4;
+    const short il = tiisg%4;
+
+    device const block_q8_0 * x = (device const block_q8_0 *) (src0 + offset0) + ix;
+    device const float      * y = (device const float      *) (src1 + offset1) + ix*QK8_0 + il*NQ;
+
+    float sumf[NP][NR0];
+    FOR_UNROLL (short p = 0; p < NP; ++p) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sumf[p][row] = 0.0f;
+        }
+    }
+
+    float yl[NQ];
+
+    for (int ib = 0; ib < nb; ib += NP*NQ) {
+        FOR_UNROLL (short p = 0; p < NP; ++p) {
+            for (short i = 0; i < NQ; ++i) {
+                yl[i] = y[i];
+            }
+
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                device const block_q8_0 * xr = (device const block_q8_0 *) ((device const char *) x + row*args.nb01);
+                device const int8_t     * qs = xr->qs + il*NQ;
+
+                float sumq = 0.f;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    sumq += qs[i] * yl[i];
+                }
+
+                sumf[p][row] += sumq*xr->d;
+            }
+
+            x += NQ;
+            y += NQ*QK8_0;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        float part = 0.0f;
+        FOR_UNROLL (short p = 0; p < NP; ++p) {
+            const float s = simd_sum(sumf[p][row]);
+            part = tiisg == p ? s : part;
+        }
+
+        const float tot = NP == 1 ? simd_broadcast_first(part) : simd_sum(part);
+        if (tiisg == 0) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
+template<short NR0, short NP>
+kernel void kernel_mul_mv_q8_0_f32_sg(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_sg_impl<NR0, NP, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_q8_0_f32_sg<4, 4>) mul_mv_q8_0_sg_t;
+
+template [[host_name("kernel_mul_mv_q8_0_f32_sg_r4_p1")]] kernel mul_mv_q8_0_sg_t kernel_mul_mv_q8_0_f32_sg<4, 1>;
+template [[host_name("kernel_mul_mv_q8_0_f32_sg_r4_p2")]] kernel mul_mv_q8_0_sg_t kernel_mul_mv_q8_0_f32_sg<4, 2>;
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >
@@ -3829,6 +3927,10 @@ template [[host_name("kernel_mul_mv_id_f8_e4m3_bf16")]] kernel kernel_mul_mv_id_
 
 template [[host_name("kernel_mul_mv_id_q8_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0>>>;
 
+template [[host_name("kernel_mul_mv_id_q8_0_f32_sg_r4_p1")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_sg_impl<4, 1>>>;
+template [[host_name("kernel_mul_mv_id_q8_0_f32_sg_r4_p2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_sg_impl<4, 2>>>;
+template [[host_name("kernel_mul_mv_id_q8_0_f32_sg_r4_p4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_sg_impl<4, 4>>>;
+
 template [[host_name("kernel_mul_mv_id_q1_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0>>>;
 template [[host_name("kernel_mul_mv_id_q2_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0>>>;
 template [[host_name("kernel_mul_mv_id_q4_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0>>>;
@@ -3849,6 +3951,7 @@ template [[host_name("kernel_mul_mv_id_q5_K_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q5_K_f32_rg2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_rg_impl<N_R0_ID_Q5_K, 2>>>;
 template [[host_name("kernel_mul_mv_id_q6_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl   <N_R0_Q6_K>>>;
 template [[host_name("kernel_mul_mv_id_q6_K_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl<N_R0_ID_Q6_K>>>;
+template [[host_name("kernel_mul_mv_id_q6_K_f32_r8")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_iq1_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq1_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq1_m_f32_disp<ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_iq2_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_disp<ggml_metal_kargs_mul_mv>>>;
