@@ -499,6 +499,46 @@ struct test_tanh_relu_sqr : public test_case {
     }
 };
 
+// GGML_OP_SCALE + SILU and GGML_OP_SCALE + SIGMOID + GGML_OP_SCALE on two views of the same rows (hyper-connection gates)
+struct test_scale_unary : public test_case {
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    const bool reuse; // use an intermediate result twice, must not fuse
+
+    std::string vars() override { return VARS_TO_STR3(n_lo, n_tokens, reuse); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SCALE_UNARY";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_scale_unary(int64_t n_lo, int64_t n_tokens, bool reuse = false) : n_lo(n_lo), n_tokens(n_tokens), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + 4, n_tokens);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * x  = ggml_sqr(ctx, a);
+        ggml_tensor * lo = ggml_scale(ctx, ggml_view_2d(ctx, x, n_lo, n_tokens, x->nb[1], 0), 0.25f);
+        ggml_tensor * w  = ggml_scale(ctx, ggml_view_2d(ctx, x, 4, n_tokens, x->nb[1], n_lo*sizeof(float)), -0.25f);
+
+        ggml_tensor * out = ggml_sum_rows(ctx, ggml_silu(ctx, lo));
+        if (reuse) {
+            out = ggml_add(ctx, out, ggml_sum_rows(ctx, lo));
+        }
+        out = ggml_add(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, w), 2.0f), out);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), -4.0f, 4.0f);
+    }
+};
+
 // GGML_OP_MUL_MAT + GGML_OP_MUL_MAT + GGML_OP_ADD (hyper-connection update: mix*streams + w*update)
 struct test_hc_update : public test_case {
     const ggml_type type; // type of the mixing matrix
@@ -5143,6 +5183,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_tanh_relu_sqr({4096, 10, 7, 1}));
     test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}));
     test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}, true));
+
+    for (int64_t n_lo : {256, 31}) {
+        for (int64_t n_tokens : {1, 3, 200}) {
+            test_cases.emplace_back(new test_scale_unary(n_lo, n_tokens));
+            test_cases.emplace_back(new test_scale_unary(n_lo, n_tokens, true));
+        }
+    }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (int64_t n_stream : {2, 3, 4, 5}) {

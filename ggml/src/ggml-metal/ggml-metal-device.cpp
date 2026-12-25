@@ -258,7 +258,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op, bool fuse_tanh_relu_sqr) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op, int op_num_fused) {
     char base[256];
     char name[256];
 
@@ -303,8 +303,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
         default: GGML_ABORT("fatal error");
     };
 
-    if (fuse_tanh_relu_sqr) {
-        op_num = OP_UNARY_NUM_TANH_RELU_SQR;
+    if (op_num_fused) {
+        op_num = op_num_fused;
     }
 
     const char * t0_str = ggml_type_name(op->src[0]->type);

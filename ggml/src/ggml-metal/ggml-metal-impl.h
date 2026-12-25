@@ -179,6 +179,8 @@
 #define OP_UNARY_NUM_LOG        17
 #define OP_UNARY_NUM_LEAKY_RELU 18
 #define OP_UNARY_NUM_TANH_RELU_SQR 19 // fused: sqr(relu(val*tanh(scale*x)))
+#define OP_UNARY_NUM_SCALE_SILU    20 // fused: silu(scale*x)
+#define OP_UNARY_NUM_SCALE_SIGMOID_SCALE 21 // fused: val*sigmoid(scale*x)
 
 #define OP_UNARY_NUM_TANH        100
 #define OP_UNARY_NUM_RELU        101

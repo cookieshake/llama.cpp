@@ -869,6 +869,43 @@ static bool ggml_metal_fusion_check_tanh_relu_sqr(
         ggml_is_contiguous_rows(nodes[0]->src[0]) && ggml_is_contiguous(nodes[4]);
 }
 
+// SCALE + SILU and SCALE + SIGMOID + SCALE
+static bool ggml_metal_fusion_check_scale_unary(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    const int n_ops = (int) fusion->ops.size();
+
+    const ggml_tensor * src = nodes[0]->src[0];
+    const ggml_tensor * dst = nodes[n_ops - 1];
+
+    if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    for (int j = 0; j < n_ops; ++j) {
+        if (nodes[j]->type != GGML_TYPE_F32 ||
+            (nodes[j]->op == GGML_OP_SCALE && ggml_get_op_params_f32(nodes[j], 1) != 0.0f)) {
+            return false;
+        }
+    }
+
+    if (ggml_get_unary_op(nodes[1]) != (n_ops == 2 ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_SIGMOID)) {
+        return false;
+    }
+
+    // the rows of the source can be further apart than the rows of the output
+    return mode == GGML_METAL_FUSION_STRUCTURAL || !ggml_metal_fusion_overlap(src, dst) ||
+        (src->data == dst->data && ggml_is_contiguous(src));
+}
+
 // mix*streams + w*update, with mix [K, M], streams [K, N], w [1, M], update [1, N]
 static bool ggml_metal_fusion_check_hc_update(
         const ggml_metal_fusion       * fusion,
@@ -1164,6 +1201,10 @@ static const std::vector<ggml_op> ops_moe_reduce_10 = {
 
 static const std::vector<ggml_op> ops_tanh_relu_sqr = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
 
+static const std::vector<ggml_op> ops_scale_silu = { GGML_OP_SCALE, GGML_OP_UNARY };
+
+static const std::vector<ggml_op> ops_scale_sigmoid_scale = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+
 static const std::vector<ggml_op> ops_hc_update = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_conv_state = {
@@ -1229,6 +1270,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
 
+    { GGML_METAL_FUSION_SCALE_SILU, ops_scale_silu, {}, false, ggml_metal_fusion_check_scale_unary },
+    { GGML_METAL_FUSION_SCALE_SIGMOID_SCALE, ops_scale_sigmoid_scale, {}, false, ggml_metal_fusion_check_scale_unary },
     { GGML_METAL_FUSION_HC_UPDATE, ops_hc_update, {}, true, ggml_metal_fusion_check_hc_update },
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
@@ -1293,6 +1336,9 @@ void ggml_metal_fusion_add_alloc_deps(
             }
             // pinning the inputs would only grow the compute buffer: the first is element-wise and safe in place, the sum of the
             // second takes the place of the first product, which is allocated while all of the inputs are alive
+            if (fusion.id == GGML_METAL_FUSION_SCALE_SILU || fusion.id == GGML_METAL_FUSION_SCALE_SIGMOID_SCALE) {
+                continue;
+            }
             if (fusion.id == GGML_METAL_FUSION_TANH_RELU_SQR || fusion.id == GGML_METAL_FUSION_HC_UPDATE) {
                 continue;
             }

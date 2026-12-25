@@ -44,6 +44,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_TANH_RELU_SQR, // SCALE + UNARY (tanh) + SCALE + UNARY (relu) + SQR (soft-clamped squared relu)
+    GGML_METAL_FUSION_SCALE_SILU,    // SCALE + UNARY (silu)
+    GGML_METAL_FUSION_SCALE_SIGMOID_SCALE, // SCALE + UNARY (sigmoid) + SCALE
     GGML_METAL_FUSION_HC_UPDATE,    // MUL_MAT + MUL_MAT + ADD (hyper-connection streams: mix*streams + w*update)
     GGML_METAL_FUSION_CONV_STATE,   // CONCAT x3 + CPY + SSM_CONV + UNARY (silu) (conv over the channels of 3 tensors and a state)
     GGML_METAL_FUSION_GDN_R3,       // (RMS_NORM + SCALE) x2 + PAD x3 + GATED_DELTA_NET + CPY + CONT (3 updates per token)

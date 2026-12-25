@@ -963,14 +963,34 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         args.val   = ggml_get_op_params_f32(op, 4); // eps
     }
 
-    // scale + tanh + scale + relu + sqr
-    const int n_fuse = op->op == GGML_OP_SCALE ? ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_TANH_RELU_SQR) : 1;
-    if (n_fuse > 1) {
-        args.val = ggml_get_op_params_f32(ctx->node(idx + 2), 0);
-        bid_dst  = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
+    int n_fuse = 1;
+    int op_num_fused = 0;
+
+    if (op->op == GGML_OP_SCALE) {
+        if ((n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_TANH_RELU_SQR)) > 1) {
+            op_num_fused = OP_UNARY_NUM_TANH_RELU_SQR;
+        } else if ((n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_SCALE_SIGMOID_SCALE)) > 1) {
+            op_num_fused = OP_UNARY_NUM_SCALE_SIGMOID_SCALE;
+        } else if ((n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_SCALE_SILU)) > 1) {
+            op_num_fused = OP_UNARY_NUM_SCALE_SILU;
+        }
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op, n_fuse > 1);
+    if (n_fuse > 1) {
+        if (n_fuse > 2) {
+            args.val = ggml_get_op_params_f32(ctx->node(idx + 2), 0);
+        }
+        bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
+
+        for (int i = 1; i < n_fuse; ++i) {
+            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+                ggml_metal_op_concurrency_reset(ctx);
+                break;
+            }
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op, op_num_fused);
 
     if (pipeline.c4) {
         args.ne00 = ne00/4;

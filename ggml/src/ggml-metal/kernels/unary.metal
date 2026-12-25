@@ -125,6 +125,16 @@ kernel void kernel_unary_impl(
             dst_ptr[i0] = ggml_metal_unary_cast<T>(y * y);
         }
 
+        if (FC_OP == OP_UNARY_NUM_SCALE_SILU) {
+            const TC y = args.scale * x;
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(y / (1 + exp(-y)));
+        }
+
+        if (FC_OP == OP_UNARY_NUM_SCALE_SIGMOID_SCALE) {
+            const TC y = args.scale * x;
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(args.val * (1 / (1 + exp(-y))));
+        }
+
         if (FC_OP == OP_UNARY_NUM_SQRT) {
             dst_ptr[i0] = ggml_metal_unary_cast<T>(sqrt(x));
         }
