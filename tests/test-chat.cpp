@@ -1826,6 +1826,34 @@ static void test_msgs_oaicompat_json_conversion() {
     }
 }
 
+// Ministral sets a user delimiter so the server can checkpoint before each [INST] turn
+static void test_ministral_user_delimiter() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user, message_assist, message_user };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    common_chat_session session(tmpls.get(), nullptr, inputs);
+
+    bool has_user_inst = false;
+    for (const auto & d : session.message_delimiters().delimiters) {
+        if (d.role == COMMON_CHAT_ROLE_USER && d.delimiter == "[INST]") {
+            has_user_inst = true;
+        }
+    }
+    assert_equals(true, has_user_inst);
+
+    // every user turn in the rendered prompt starts with [INST]
+    const std::string & prompt = session.prompt().str();
+    size_t count = 0;
+    for (size_t pos = prompt.find("[INST]"); pos != std::string::npos; pos = prompt.find("[INST]", pos + 1)) {
+        count++;
+    }
+    assert_equals<size_t>(2, count);
+}
+
 static void test_msg_token_delimiters_split() {
     LOG_DBG("%s\n", __func__);
 
@@ -10252,6 +10280,7 @@ int main(int argc, char ** argv) {
         test_msg_diffs_compute();
         test_msgs_oaicompat_json_conversion();
         test_msg_token_delimiters_split();
+        test_ministral_user_delimiter();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_convert_transcriptions_to_chatcmpl();

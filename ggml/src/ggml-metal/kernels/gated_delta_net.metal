@@ -324,3 +324,114 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+// 3 updates per token: the first one decays the state, the last one is read. The updates of a token are applied in one pass
+// over the state, using the products between the keys (k) and the query (q) of the token:
+//   s' = s*exp(g) + k0*d0 + k1*d1 + k2*d2, where d_i = (v_i - s_i*k_i)*b_i and s_i is the state before update i
+// each simdgroup handles NR rows of the state of 128 columns
+kernel void kernel_gated_delta_net_r3(
+        constant ggml_metal_kargs_gated_delta_net_r3 & args,
+        device const char   * q,
+        device const char   * k,
+        device const char   * v,
+        device const float  * g,
+        device const float  * b,
+        device const float4 * s,
+        device       float4 * dst_state,
+        device       float  * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort sgptg[[simdgroups_per_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short S  = 128;
+    constexpr short NR = N_R0_GDN_R3;
+
+    const int nh = args.nh;
+    const int ih = tgpig.y;
+    const int is = tgpig.z;
+    const int ir = (tgpig.x*sgptg + sgitg)*NR;
+
+    const int offs = ((is*nh + ih)*S + ir)*(S/4) + tiisg;
+
+    float4 ls[NR];
+    bool zero = ir >= args.nv;
+
+    FOR_UNROLL (short i = 0; i < NR; ++i) {
+        ls[i] = s[offs + i*(S/4)];
+        zero  = zero && all(ls[i] == 0.0f);
+    }
+
+    // rows without a value stay zero
+    if (simd_all(zero)) {
+        FOR_UNROLL (short i = 0; i < NR; ++i) {
+            dst_state[offs + i*(S/4)] = 0.0f;
+        }
+        return;
+    }
+
+    q += is*args.nt*args.nbt + (ih*(S/4) + tiisg)*sizeof(float4);
+    k += is*args.nt*args.nbt + (ih*(S/4) + tiisg)*sizeof(float4);
+    v += is*args.nt*args.nbt + ih*args.nv*sizeof(float);
+    g += is*args.nt*nh   + ih;
+    b += is*args.nt*nh*3 + ih;
+
+    dst += (is*args.nt*nh + ih)*args.nv + ir;
+
+    for (int t = 0; t < args.nt; ++t) {
+        float4 k0 = ((device const float4 *) k)[0];
+        float4 k1 = ((device const float4 *) k)[nh*(S/4)];
+        float4 k2 = ((device const float4 *) k)[nh*(S/4)*2];
+        float4 qt = ((device const float4 *) q)[0];
+
+        // rms norm + scale
+        const float4 nrm = args.scale/sqrt(simd_sum(float4(dot(k0, k0), dot(k1, k1), dot(k2, k2), dot(qt, qt)))/S + args.eps);
+
+        k0 *= nrm[0];
+        k1 *= nrm[1];
+        k2 *= nrm[2];
+        qt *= nrm[3];
+
+        const float3 kk = simd_sum(float3(dot(k0, k1), dot(k0, k2), dot(k1, k2)));
+        const float3 kq = simd_sum(float3(dot(k0, qt), dot(k1, qt), dot(k2, qt)));
+
+        const float3 bt = float3(b[0], b[nh], b[nh*2]);
+
+        const float g_exp = exp(g[0]);
+
+        FOR_UNROLL (short i = 0; i < NR; ++i) {
+            ls[i] *= g_exp;
+
+            const float4 p = simd_sum(float4(dot(ls[i], k0), dot(ls[i], k1), dot(ls[i], k2), dot(ls[i], qt)));
+
+            const bool has_v = ir + i < args.nv;
+
+            const float3 vt = has_v ? float3(
+                    ((device const float *) v)[ir + i],
+                    ((device const float *) v)[ir + i + nh*args.nv],
+                    ((device const float *) v)[ir + i + nh*args.nv*2]) : float3(0.0f);
+
+            float3 d;
+            d[0] = (vt[0] - p[0])*bt[0];
+            d[1] = (vt[1] - p[1] - d[0]*kk[0])*bt[1];
+            d[2] = (vt[2] - p[2] - d[0]*kk[1] - d[1]*kk[2])*bt[2];
+
+            ls[i] += k0*d[0] + k1*d[1] + k2*d[2];
+
+            if (tiisg == 0 && has_v) {
+                dst[i] = (p[3] + dot(d, kq))*(1.0f/sqrt((float) S));
+            }
+        }
+
+        q += args.nbt;
+        k += args.nbt;
+        v += args.nbt;
+        g += nh;
+        b += nh*3;
+
+        dst += nh*args.nv;
+    }
+
+    FOR_UNROLL (short i = 0; i < NR; ++i) {
+        dst_state[offs + i*(S/4)] = ls[i];
+    }
+}

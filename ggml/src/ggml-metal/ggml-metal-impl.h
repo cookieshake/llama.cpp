@@ -138,6 +138,7 @@
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
+#define FC_MUL_MM_TINY                 2600
 #define FC_DSV4_HC                     2000
 #define FC_PAD                         2100
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
@@ -147,6 +148,10 @@
 #define FC_GROUP_NORM                  2500
 
 // op-specific constants
+#ifndef N_R0_GDN_R3
+#define N_R0_GDN_R3 8 // state rows per simdgroup
+#endif
+
 #define OP_FLASH_ATTN_EXT_NQPSG 8
 #define OP_FLASH_ATTN_EXT_NCPSG 64
 
@@ -173,6 +178,7 @@
 #define OP_UNARY_NUM_COS        16
 #define OP_UNARY_NUM_LOG        17
 #define OP_UNARY_NUM_LEAKY_RELU 18
+#define OP_UNARY_NUM_TANH_RELU_SQR 19 // fused: sqr(relu(val*tanh(scale*x)))
 
 #define OP_UNARY_NUM_TANH        100
 #define OP_UNARY_NUM_RELU        101
@@ -990,6 +996,17 @@ typedef struct {
     uint64_t nb2;
 } ggml_metal_kargs_ssm_conv;
 
+// causal conv of width 4 over concat(a, b, c), with the last 3 inputs of the previous ubatch in a state
+typedef struct {
+    int32_t  na;  // channels up to the end of a
+    int32_t  nab; // ... of b
+    int32_t  nc;  // ... of c
+    int32_t  nt;  // tokens per seq
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbd2;
+} ggml_metal_kargs_ssm_conv_state;
+
 typedef struct {
     int64_t  d_state;
     int64_t  d_inner;
@@ -1076,6 +1093,16 @@ typedef struct {
     uint64_t nb82;
     uint64_t nb83;
 } ggml_metal_kargs_gated_delta_net;
+
+// GATED_DELTA_NET with 3 updates per token, fused with the norms, the zero padding and the read of the last update
+typedef struct {
+    int32_t  nv;    // rows of the state with a value, the rest was padded with zeros
+    int32_t  nh;    // heads
+    int32_t  nt;    // tokens per seq
+    float    scale; // of the l2 norm of q and k
+    float    eps;
+    uint64_t nbt;   // stride of the tokens in q, k and v
+} ggml_metal_kargs_gated_delta_net_r3;
 
 typedef struct {
     int32_t  ne00;
@@ -1332,6 +1359,13 @@ typedef struct {
     int32_t ne00; // n_embd
     int32_t ne02; // n_tokens
 } ggml_metal_kargs_moe_reduce;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    int64_t  ne11;
+} ggml_metal_kargs_mul_mm_tiny;
 
 typedef struct {
     int32_t nrows;

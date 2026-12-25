@@ -258,7 +258,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op, bool fuse_tanh_relu_sqr) {
     char base[256];
     char name[256];
 
@@ -302,6 +302,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
             } break;
         default: GGML_ABORT("fatal error");
     };
+
+    if (fuse_tanh_relu_sqr) {
+        op_num = OP_UNARY_NUM_TANH_RELU_SQR;
+    }
 
     const char * t0_str = ggml_type_name(op->src[0]->type);
     const char * t_str  = ggml_type_name(op->type);
@@ -1484,6 +1488,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                // 8 blocks per simdgroup pass: rows of 768 weights would leave half of the threads of the generic kernel idle
+                if (ne01 % 16 == 0) {
+                    const bool is_short = ne00 <= 1024 && ne00 % 256 == 0;
+
+                    nr0    = is_short ? 8 : 4;
+                    suffix = is_short ? "_short" : "_r4";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {
@@ -1869,6 +1880,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
         ggml_metal_cv_set_int32(cv, top_k,     FC_TOPK_MOE + 2);
         ggml_metal_cv_set_int32(cv, gating,    FC_TOPK_MOE + 3);
         ggml_metal_cv_set_bool (cv, pbias,     FC_TOPK_MOE + 4);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_tiny(ggml_metal_library_t lib, ggml_type tsrc0, bool fuse_add) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_mul_mm_tiny_%s", ggml_type_name(tsrc0));
+    snprintf(name, 256, "%s_add=%d", base, fuse_add);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, fuse_add, FC_MUL_MM_TINY + 0);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

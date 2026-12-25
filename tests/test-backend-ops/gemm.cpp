@@ -1123,6 +1123,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
 
+    // short and long rows, with row counts that do and do not divide into full simdgroup passes
+    for (int64_t k : {256, 512, 768, 1024, 1280, 4096}) {
+        for (int64_t m : {16, 30, 768, 4096}) {
+            for (int64_t n : {1, 3}) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, false, m, n, k, 0, false, n == 3));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, true, 64, 1, 768, 80));
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.

@@ -41,6 +41,17 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+bool ggml_metal_op_mul_mat_use_tiny(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+           src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           src0->ne[0] <= 4 && src0->ne[1] <= 4 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+           src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] >= src0->nb[0]*src0->ne[0] &&
+           ggml_is_contiguous(src1) && ggml_is_contiguous(op) && ggml_get_src_scale(op, 0) == nullptr;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];

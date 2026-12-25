@@ -474,3 +474,89 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+// one input of the conv: channel ic of token it (over all seqs)
+static inline float ssm_conv_state_src(
+        constant ggml_metal_kargs_ssm_conv_state & args,
+        device const float * a,
+        device const float * b,
+        device const float * c,
+        int ic,
+        int it) {
+    if (ic < args.na) {
+        return a[it*args.na + ic];
+    }
+    if (ic < args.nab) {
+        return b[it*(args.nab - args.na) + ic - args.na];
+    }
+    return c[it*(args.nc - args.nab) + ic - args.nab];
+}
+
+// the tokens that read the state, then the update of the state: one thread per channel, so that the state can be updated in place
+kernel void kernel_ssm_conv_state_head(
+        constant ggml_metal_kargs_ssm_conv_state & args,
+        device const float * a,
+        device const float * b,
+        device const float * c,
+        device const float4 * w,
+        device const char  * src,
+        device       char  * dst_state,
+        device       float * dst,
+        uint2 tpig[[thread_position_in_grid]]) {
+    const int ic = tpig.x;
+    const int is = tpig.y;
+
+    if (ic >= args.nc) {
+        return;
+    }
+
+    device const float * s = (device const float *) (src + is*args.nbs2 + ic*args.nbs1);
+
+    float4 x = float4(0.0f, s[0], s[1], s[2]);
+
+    for (int t = 0; t < min(args.nt, 3); ++t) {
+        x = float4(x.yzw, ssm_conv_state_src(args, a, b, c, ic, is*args.nt + t));
+
+        const float y = dot(x, w[ic]);
+
+        dst[(is*args.nt + t)*args.nc + ic] = y/(1.0f + exp(-y));
+    }
+
+    for (int t = max(3, args.nt - 3); t < args.nt; ++t) {
+        x = float4(x.yzw, ssm_conv_state_src(args, a, b, c, ic, is*args.nt + t));
+    }
+
+    device float * d = (device float *) (dst_state + is*args.nbd2) + ic*3;
+
+    d[0] = x[1];
+    d[1] = x[2];
+    d[2] = x[3];
+}
+
+// the rest of the tokens
+kernel void kernel_ssm_conv_state_tail(
+        constant ggml_metal_kargs_ssm_conv_state & args,
+        device const float * a,
+        device const float * b,
+        device const float * c,
+        device const float4 * w,
+        device       float * dst,
+        uint3 tpig[[thread_position_in_grid]]) {
+    const int ic = tpig.x;
+    const int it = tpig.z*args.nt + 3 + tpig.y;
+
+    if (ic >= args.nc) {
+        return;
+    }
+
+    const float4 x = {
+        ssm_conv_state_src(args, a, b, c, ic, it - 3),
+        ssm_conv_state_src(args, a, b, c, ic, it - 2),
+        ssm_conv_state_src(args, a, b, c, ic, it - 1),
+        ssm_conv_state_src(args, a, b, c, ic, it),
+    };
+
+    const float y = dot(x, w[ic]);
+
+    dst[it*args.nc + ic] = y/(1.0f + exp(-y));
+}
