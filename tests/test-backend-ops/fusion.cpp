@@ -629,6 +629,41 @@ struct test_conv_state : public test_case {
     }
 };
 
+// GGML_OP_CONT(transpose) + GGML_OP_SSM_CONV + SILU (conv over channels-first columns)
+struct test_conv_cols : public test_case {
+    const int64_t C;
+    const int64_t T;
+    const int64_t S;
+    const bool reuse; // use an intermediate result twice, must not fuse
+
+    std::string vars() override { return VARS_TO_STR4(C, T, S, reuse); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_COLS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_conv_cols(int64_t C, int64_t T, int64_t S, bool reuse = false) : C(C), T(T), S(S), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, 3, S);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, T, S);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+
+        ggml_tensor * cols = ggml_concat(ctx, hist, x, 1);
+        ggml_tensor * in   = ggml_cont(ctx, ggml_transpose(ctx, cols));
+        ggml_tensor * out  = ggml_silu(ctx, ggml_ssm_conv(ctx, in, w));
+        if (reuse) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, in));
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_PAD x3 + GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (3 updates per token, the inputs are padded with zeros)
 struct test_gdn_r3 : public test_case {
     const int64_t d_value;
@@ -5183,6 +5218,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_tanh_relu_sqr({4096, 10, 7, 1}));
     test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}));
     test_cases.emplace_back(new test_tanh_relu_sqr({  33,  5, 3, 2}, true));
+
+    for (int64_t C : {8192, 300}) {
+        for (int64_t T : {1, 3, 70}) {
+            test_cases.emplace_back(new test_conv_cols(C, T, 1));
+            test_cases.emplace_back(new test_conv_cols(C, T, 2));
+        }
+        test_cases.emplace_back(new test_conv_cols(C, 3, 1, true));
+    }
 
     for (int64_t n_lo : {256, 31}) {
         for (int64_t n_tokens : {1, 3, 200}) {

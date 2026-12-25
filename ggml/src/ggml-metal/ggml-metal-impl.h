@@ -1010,6 +1010,11 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv_state;
 
 typedef struct {
+    int32_t  nc; // channels
+    int32_t  nt; // tokens per seq, the input has 3 more
+} ggml_metal_kargs_ssm_conv_cols;
+
+typedef struct {
     int64_t  d_state;
     int64_t  d_inner;
     int64_t  n_head;

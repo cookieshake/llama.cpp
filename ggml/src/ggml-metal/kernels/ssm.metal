@@ -475,6 +475,30 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
     }
 }
 
+// silu of the causal conv of width 4 over the columns x [nc, nt + 3, n_seqs], one thread per output
+kernel void kernel_ssm_conv_cols_silu(
+        constant ggml_metal_kargs_ssm_conv_cols & args,
+        device const float  * x,
+        device const float4 * w,
+        device       float  * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int ic = tgpig.x*ntg.x + tpitg;
+    if (ic >= args.nc) {
+        return;
+    }
+
+    const int it = tgpig.y;
+    const int is = tgpig.z;
+
+    device const float * s = x + ((int64_t) is*(args.nt + 3) + it)*args.nc + ic;
+
+    const float sumf = dot(float4(s[0], s[args.nc], s[2*args.nc], s[3*args.nc]), w[ic]);
+
+    dst[((int64_t) is*args.nt + it)*args.nc + ic] = sumf/(1.0f + exp(-sumf));
+}
+
 // one input of the conv: channel ic of token it (over all seqs)
 static inline float ssm_conv_state_src(
         constant ggml_metal_kargs_ssm_conv_state & args,

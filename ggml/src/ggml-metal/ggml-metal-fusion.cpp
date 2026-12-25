@@ -966,6 +966,44 @@ static bool ggml_metal_fusion_check_uses(const ggml_cgraph * gf, int first, int 
 }
 
 // x = concat(a, b, c) [C, T, S], conv_x = concat(state [3, C, S], x^T), state = last 3 columns of conv_x, silu(ssm_conv(conv_x, w))
+static bool ggml_metal_fusion_check_conv_cols(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const ggml_tensor * cont = nodes[0];
+    const ggml_tensor * conv = nodes[1];
+    const ggml_tensor * silu = nodes[2];
+
+    const ggml_tensor * xt = cont->src[0];
+    const ggml_tensor * w  = conv->src[1];
+
+    const int64_t n = cont->ne[0];
+    const int64_t C = cont->ne[1];
+
+    // the columns [C, n, S], packed, seen through a transpose
+    if (xt->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || !ggml_are_same_shape(xt, cont) || cont->ne[3] != 1 ||
+        xt->nb[1] != sizeof(float) || xt->nb[0] != C*sizeof(float) || xt->nb[2] != n*C*sizeof(float)) {
+        return false;
+    }
+
+    if (conv->src[0] != cont || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w) ||
+        silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+
+    const int out = node_idxs[idx + 2];
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &out, 1)) {
+        return false;
+    }
+
+    return mode == GGML_METAL_FUSION_STRUCTURAL ||
+        (!ggml_metal_fusion_overlap(silu, xt) && !ggml_metal_fusion_overlap(silu, w));
+}
+
 static bool ggml_metal_fusion_check_conv_state(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1212,6 +1250,8 @@ static const std::vector<ggml_op> ops_conv_state = {
     GGML_OP_SSM_CONV, GGML_OP_UNARY
 };
 
+static const std::vector<ggml_op> ops_conv_cols = { GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+
 static const std::vector<ggml_op> ops_gdn_r3 = {
     GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RESHAPE, // q, k
     GGML_OP_PAD, GGML_OP_RESHAPE, GGML_OP_PAD, GGML_OP_RESHAPE, GGML_OP_PAD, GGML_OP_RESHAPE, // q, v, g
@@ -1278,6 +1318,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_CONV_STATE, ops_conv_state, {}, true, ggml_metal_fusion_check_conv_state },
 
+    { GGML_METAL_FUSION_CONV_COLS, ops_conv_cols, {}, true, ggml_metal_fusion_check_conv_cols },
     { GGML_METAL_FUSION_GDN_R3, ops_gdn_r3, {}, true, ggml_metal_fusion_check_gdn_r3 },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
