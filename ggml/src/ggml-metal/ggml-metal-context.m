@@ -569,7 +569,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             // a small first chunk starts the GPU early, larger ones after it avoid the gaps between command buffers
             const int n_nodes_chunk_0 = 64;
-            const int n_nodes_chunk   = 1024;
+            const int n_nodes_chunk   = 512;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
