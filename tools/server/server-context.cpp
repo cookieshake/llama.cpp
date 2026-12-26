@@ -17,8 +17,10 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-cpp.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
+#include "reasoning-budget.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
@@ -26,6 +28,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -344,6 +347,10 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+
+    // tracks whether generation is inside a reasoning block, only used to count tokens (never applied to logits)
+    llama_sampler_ptr reasoning_tracker;
+
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -491,6 +498,7 @@ struct server_slot {
             spec_ckpt.clear();
         }
         generated_tokens.clear();
+        reasoning_tracker.reset();
         generated_token_probs.clear();
         json_schema = json();
 
@@ -2326,6 +2334,16 @@ private:
                 return false;
             }
 
+            const auto & sampling = task.params.sampling;
+            if (!sampling.reasoning_budget_start.empty() && !sampling.reasoning_budget_end.empty()) {
+                slot.reasoning_tracker.reset(common_reasoning_budget_init(
+                        nullptr, { sampling.reasoning_budget_start }, sampling.reasoning_budget_end, {}, INT_MAX));
+                // the template may have already opened (or closed) the reasoning block
+                for (const llama_token token : common_tokenize(vocab, sampling.generation_prompt, false, true)) {
+                    llama_sampler_accept(slot.reasoning_tracker.get(), token);
+                }
+            }
+
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
@@ -2402,6 +2420,14 @@ private:
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+
+        if (auto * tracker = slot.reasoning_tracker.get()) {
+            const bool was_reasoning = common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING;
+            llama_sampler_accept(tracker, result.tok);
+            if (was_reasoning && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
+                slot.stats.n_gen_reasoning++;
+            }
+        }
 
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {
@@ -5867,10 +5893,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // OAI counts generated tokens across all choices
                 int64_t n_completion_tokens = 0;
+                int64_t n_reasoning_tokens  = 0;
                 for (auto & item : arr) {
                     n_completion_tokens += item["usage"]["completion_tokens"].get<int64_t>();
+                    n_reasoning_tokens  += item["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int64_t>();
                 }
                 usage["completion_tokens"] = n_completion_tokens;
+                usage["completion_tokens_details"]["reasoning_tokens"] = n_reasoning_tokens;
                 usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
 
                 res->ok(arr[0]);

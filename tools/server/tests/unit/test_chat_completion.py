@@ -75,6 +75,39 @@ def test_chat_completion_cached_tokens():
         assert res.body["usage"]["prompt_tokens"] == n_prompt
         assert res.body["usage"]["prompt_tokens_details"]["cached_tokens"] == n_cache
 
+
+@pytest.mark.parametrize("effort,n_reasoning", [("high", 8), ("off", 0)])
+def test_usage_reasoning_tokens(effort, n_reasoning, tmp_path):
+    global server
+    server.jinja = True
+    # the template opens <think> in the prompt, the model never closes it; "off" closes it in the prompt
+    with open('../../../models/templates/Qwen4-35B-A3B.jinja', encoding='utf-8') as f:
+        template = f.read()
+    # the test model has no <think> token and tokenizes a standalone tag with a leading space, so match that
+    head, gen = template.rsplit("{%- if add_generation_prompt -%}", 1)
+    gen = gen.replace("'<think>'", "' <think>'").replace("'</think>'", "' </think>'")
+    template_file = tmp_path / "template.jinja"
+    template_file.write_text(head + "{%- if add_generation_prompt -%}" + gen, encoding='utf-8')
+    server.chat_template_file = str(template_file)
+    server.start()
+    messages = [{"role": "user", "content": "Hello"}]
+    chat = {"max_tokens": 8, "messages": messages, "reasoning_effort": effort}
+
+    res = server.make_request("POST", "/chat/completions", data=chat)
+    assert res.status_code == 200, res.body
+    assert res.body["usage"]["completion_tokens"] == 8
+    assert res.body["usage"]["completion_tokens_details"]["reasoning_tokens"] == n_reasoning
+
+    res = server.make_request("POST", "/chat/completions", data={**chat, "n": 2})
+    assert res.body["usage"]["completion_tokens_details"]["reasoning_tokens"] == 2 * n_reasoning
+
+    resp = {"max_output_tokens": 8, "input": "Hello", "reasoning": {"effort": effort}}
+    res = server.make_request("POST", "/v1/responses", data=resp)
+    assert res.body["usage"]["output_tokens_details"]["reasoning_tokens"] == n_reasoning
+
+    events = list(server.make_stream_request("POST", "/v1/responses", data={**resp, "stream": True}))
+    assert events[-1]["response"]["usage"]["output_tokens_details"]["reasoning_tokens"] == n_reasoning
+
 @pytest.mark.parametrize(
     "system_prompt,user_prompt,max_tokens,re_content,n_prompt,n_predicted,finish_reason",
     [

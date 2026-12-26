@@ -370,6 +370,7 @@ json server_task_result_cmpl_final::usage_json_oaicompat() {
         {"prompt_tokens",     n_prompt_tokens},
         {"total_tokens",      n_decoded + n_prompt_tokens},
         {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
+        {"completion_tokens_details", json { {"reasoning_tokens", stats.n_gen_reasoning} }},
     };
 }
 
@@ -634,6 +635,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             {"output_tokens", n_decoded},
             {"total_tokens",  n_decoded + n_prompt_tokens},
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
+            {"output_tokens_details", json { {"reasoning_tokens", stats.n_gen_reasoning} }},
         }},
     };
 
@@ -777,6 +779,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                     {"output_tokens", n_decoded},
                     {"total_tokens",  n_decoded + n_prompt_tokens},
                     {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
+                    {"output_tokens_details", json { {"reasoning_tokens", stats.n_gen_reasoning} }},
                 }}
             }},
         }}

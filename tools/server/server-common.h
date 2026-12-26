@@ -446,6 +446,7 @@ struct server_slot_stats {
     uint64_t n_prompt_cached    = 0;
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
+    uint64_t n_gen_reasoning    = 0; // part of n_gen, without the start/end tags
 
     // speculative decoding stats
     // note: the per-position breakdown lives in server_slot, it is not needed in a task result

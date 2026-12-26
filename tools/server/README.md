@@ -1626,6 +1626,9 @@ The response also includes a standard `usage` object:
         "total_tokens": 92,
         "prompt_tokens_details": {
             "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+            "reasoning_tokens": 0
         }
     }
 }
