@@ -63,7 +63,7 @@
 #define N_R0_Q3_K 2
 #define N_SG_Q3_K 2
 
-#define N_R0_Q4_K 2
+#define N_R0_Q4_K 4
 #define N_SG_Q4_K 2
 
 #define N_R0_Q5_K 1
@@ -106,7 +106,6 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
-#define N_R0_ID_Q4_K   4
 #define N_R0_ID_Q5_K   4
 #define N_R0_ID_Q6_K   4
 #define N_R0_ID_IQ4_XS 4

@@ -2031,6 +2031,14 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // Muse Glimmer 30B projections: decode (1) and draft verification (n_draft + 1) batch sizes
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 19968, n, 6656, {1, 1}, {1, 1})); // ffn gate/up
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6656, n, 19968, {1, 1}, {1, 1})); // ffn down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 6656, n, 19968, {1, 1}, {1, 1})); // ffn down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 6656, {1, 1}, {1, 1}));  // attn q/gate
+    }
+
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
